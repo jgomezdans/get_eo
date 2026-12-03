@@ -35,13 +35,14 @@ dependencies = [
     "pystac-client",
     "requests",
     "zarr>=3",
+    "fsspec[http]",
 ]
 
 [project.optional-dependencies]
 gee = ["earthengine-api", "xee"]      # source="gee" (Sentinel-2, ERA5-Land)
 cdse = ["boto3"]                      # source="cdse" (Sentinel-2)
-cds = ["cdsapi"]                      # open_era5(source="cds")
-all = ["earthengine-api", "xee", "boto3", "cdsapi"]
+cds = ["cdsapi", "h5netcdf"]           # open_era5(source="cds")
+all = ["earthengine-api", "xee", "boto3", "cdsapi", "h5netcdf"]
 dev = ["pytest", "pytest-cov", "ruff", "pvlib"]
 
 [project.urls]

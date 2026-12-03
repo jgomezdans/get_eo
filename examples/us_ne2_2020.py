@@ -10,8 +10,8 @@ SITE = (-96.4701, 41.1649)          # (lon, lat) of the flux tower
 START, END = "2020-01-01", "2020-12-31"
 
 # --- Meteorology: hourly ERA5, same variables as the AmeriFlux reader ----
-met = geo.open_era5(SITE, START, END, soil_temp=True)   # source="openmeteo" (no account)
-# met = geo.open_era5(SITE, START, END, source="gee")   # ERA5-Land via Earth Engine
+met = geo.open_era5(SITE, START, END, source="openmeteo", soil_temp=True)  # limited, no account
+# met = geo.open_era5(SITE, START, END, model="era5_land")  # full fields via Earth Engine
 print(met)
 
 # --- Soils: SoilGrids 250 m, six depths, conventional units --------------

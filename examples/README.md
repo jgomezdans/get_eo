@@ -5,7 +5,7 @@ irrigated maize-soybean rotation) over calendar year 2020:
 
 | What | Call | Result |
 |------|------|--------|
-| Hourly meteorology (ERA5) | `geo.open_era5(SITE, START, END)` | `time: 8784`, `t_air rh wind_speed solar_radiation precipitation p_atm co2_ppm` plus `t_soil_1..4` |
+| Hourly meteorology (ERA5) | `geo.open_era5(SITE, START, END, source="openmeteo", soil_temp=True)` | `time: 8784`, `t_air rh wind_speed solar_radiation precipitation p_atm co2_ppm` plus `t_soil_1..4` |
 | Soils (SoilGrids 250 m) | `geo.open_soilgrids(SITE, buffer_m=1500)` | `depth: 6, y: 13, x: 14`, clay/sand/silt/bdod/cfvo/soc/nitrogen/phh2o/cec |
 | Terrain (Copernicus GLO-30) | `geo.open_dem(SITE, buffer_m=1500)` | `elevation`, `slope`, `aspect` at 30 m; about 355 m, slope under 1 degree on average |
 | Sentinel-2 L2A + ECOSTRESS (lazy) | `geo.open_aoi(SITE, START, END, buffer_m=1500)` | dict with `s2` (144 scenes, 10 bands, 322 x 322 px at 10 m) and `ecostress` |
@@ -16,7 +16,7 @@ import get_eo as geo
 SITE = (-96.4701, 41.1649)          # (lon, lat) of the flux tower
 START, END = "2020-01-01", "2020-12-31"
 
-met  = geo.open_era5(SITE, START, END, soil_temp=True)   # or source="gee" / "cds"
+met  = geo.open_era5(SITE, START, END, source="openmeteo", soil_temp=True)
 dem  = geo.open_dem(SITE, buffer_m=1500)
 soil = geo.open_soilgrids(SITE, buffer_m=1500)
 obs  = geo.open_aoi(SITE, START, END, buffer_m=1500)   # source="aws" | "planetary" | "cdse" | "gee"
@@ -36,10 +36,9 @@ s2_70m = geo.aggregate_to(s2.isel(time=good), eco)   # S2 on the ECOSTRESS 70 m 
 ## What you get
 
 * **Meteorology**: 8784 hourly values (2020 is a leap year), same names and
-  units as the AmeriFlux CSV reader. The default source is Open-Meteo's ERA5
-  service (no account; elevation-adjusted and rounded, see the main README).
-  Use `source="gee"` for ERA5-Land from Earth Engine, or `source="cds"` for
-  unmodified ERA5.
+  units as the AmeriFlux CSV reader. This year-long example uses Open-Meteo
+  for a small transfer. Use `model="era5"` or `model="era5_land"` with the
+  default source for the full fields, including `LW_IN` and soil moisture.
 * **Soils**: clay is about 35 % and bulk density 1.4-1.65 kg dm-3 down the
   profile, pH 6.4-7.4, with soil organic carbon falling from about 21 g kg-1
   at the surface to about 3 g kg-1 below 1 m.
