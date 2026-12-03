@@ -131,7 +131,7 @@ def test_s2_ecostress_grids_align(data):
 
 
 def test_era5_openmeteo_live():
-    m = eox.open_era5(AOI, "2022-07-15", "2022-07-16")
+    m = eox.open_era5(AOI, "2022-07-15", "2022-07-16", source="openmeteo")
     assert m.sizes["time"] == 48
     assert 0 < float(m.t_air.mean()) < 45 and 0 <= float(m.rh.min())
     assert 85000 < float(m.p_atm.mean()) < 105000
@@ -151,7 +151,8 @@ def test_dem_live():
 
 
 def test_era5_soil_temp_live():
-    m = eox.open_era5(AOI, "2022-07-15", "2022-07-16", soil_temp=True)
+    m = eox.open_era5(AOI, "2022-07-15", "2022-07-16",
+                      source="openmeteo", soil_temp=True)
     assert float(m.t_soil_1.mean()) > float(m.t_soil_4.mean())   # summer: warm top
 
 

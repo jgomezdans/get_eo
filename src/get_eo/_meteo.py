@@ -12,7 +12,7 @@ centroid and the result has a single ``time`` dimension.
 
 Sources
 -------
-``openmeteo`` (default)
+``openmeteo`` (limited)
     The Open-Meteo historical API, which serves ERA5 (``models=era5``) or
     ERA5-Land with no account. Free for non-commercial use, CC BY 4.0.
     Open-Meteo is not the raw grid cell: it adjusts temperature and
@@ -25,14 +25,17 @@ Sources
     ERA5-Land is a land-only replay of ERA5 at higher resolution, so its
     values differ slightly from ERA5 proper. Unmodified, unrounded.
 ``cds``
-    The Copernicus Climate Data Store ERA5 time-series dataset
+    Copernicus Climate Data Store ERA5 and ERA5-Land datasets
     (``pip install cdsapi``; needs a current-format key in
     ``~/.cdsapirc`` and the ERA5 licence accepted).
+``arco`` (default for ERA5)
+    Hourly ERA5 at 0.25 degrees from Google's public ARCO ERA5 Zarr store.
+    Reads anonymously over HTTPS.
 
-Time convention (both sources): timestamps are UTC. ``t_air``, ``rh``,
+Time convention: timestamps are UTC. ``t_air``, ``rh``,
 ``wind_speed`` and ``p_atm`` are instantaneous values at the timestamp;
-``solar_radiation`` (mean) and ``precipitation`` (sum) are over the hour
-*ending* at the timestamp (the ERA5 accumulation convention).
+``solar_radiation`` and optional ``LW_IN`` are means, and ``precipitation``
+is a sum, over the hour *ending* at the timestamp.
 """
 
 from __future__ import annotations
@@ -56,6 +59,10 @@ log = logging.getLogger(__name__)
 OPEN_METEO_URL = "https://archive-api.open-meteo.com/v1/archive"
 CDS_URL = "https://cds.climate.copernicus.eu/api"
 CDS_DATASET = "reanalysis-era5-single-levels-timeseries"
+CDS_GRID_DATASET = "reanalysis-era5-single-levels"
+CDS_LAND_DATASET = "reanalysis-era5-land-timeseries"
+ARCO_DATASET = ("https://storage.googleapis.com/gcp-public-data-arco-era5/ar/"
+                "full_37-1h-0p25deg-chunk-1.zarr-v3")
 CDS_VARIABLES = ["2m_temperature", "2m_dewpoint_temperature",
                  "10m_u_component_of_wind", "10m_v_component_of_wind",
                  "surface_pressure", "total_precipitation",
@@ -65,6 +72,7 @@ _CDS_SHORT = {"2m_temperature": "t2m", "2m_dewpoint_temperature": "d2m",
               "10m_u_component_of_wind": "u10", "10m_v_component_of_wind": "v10",
               "surface_pressure": "sp", "total_precipitation": "tp",
               "surface_solar_radiation_downwards": "ssrd"}
+_CDS_LW = "surface_thermal_radiation_downwards"
 
 VARIABLES = ("t_air", "rh", "wind_speed", "solar_radiation", "precipitation",
              "p_atm", "co2_ppm")
@@ -92,6 +100,10 @@ _ATTRS = {
     "solar_radiation": dict(
         long_name="Downwelling shortwave radiation", units="W/m²",
         standard_name="surface_downwelling_shortwave_flux_in_air"),
+    "LW_IN": dict(
+        long_name="Downwelling longwave radiation", units="W/m²",
+        standard_name="surface_downwelling_longwave_flux_in_air",
+        cell_methods="time: mean (interval: 1 hour)"),
     "precipitation": dict(long_name="Precipitation", units="mm",
                           standard_name="precipitation_amount"),
     "p_atm": dict(long_name="Atmospheric pressure", units="Pa",
@@ -148,7 +160,7 @@ def _build(cols: dict, lat: float, lon: float, co2_ppm: float,
     n = len(cols["time"])
     data = {k: ("time", np.asarray(cols[k], "float32")) for k in VARIABLES[:-1]}
     data["co2_ppm"] = ("time", np.full(n, co2_ppm, "float32"))
-    for k in (*SOIL_LAYERS, *SWC_LAYERS):
+    for k in (*SOIL_LAYERS, *SWC_LAYERS, "LW_IN"):
         if k in cols:
             data[k] = ("time", np.asarray(cols[k], "float32"))
     ds = xr.Dataset(
@@ -237,7 +249,7 @@ def _fetch_openmeteo(lat, lon, start, end, model, soil_temp=False,
     if soil_moisture:
         for k, name in zip(SWC_LAYERS, _OM_SWC):
             cols[k] = df[name].values
-    attrs = dict(source="open-meteo", model=model,
+    attrs = dict(source="open-meteo", model=model, dataset=OPEN_METEO_URL,
                  note="elevation-adjusted by Open-Meteo; values rounded",
                  license="CC BY 4.0 (Open-Meteo, contains modified "
                          "Copernicus Climate Change Service information)")
@@ -255,8 +267,8 @@ def _read_cds_file(path) -> xr.Dataset:
     return xr.open_dataset(path).load()
 
 
-def _fetch_cds(lat, lon, start, end, _model, soil_temp=False,
-               soil_moisture=False):
+def _fetch_cds(lat, lon, start, end, model, soil_temp=False,
+               soil_moisture=False, longwave=False):
     try:
         import cdsapi
     except ImportError as err:
@@ -264,39 +276,66 @@ def _fetch_cds(lat, lon, start, end, _model, soil_temp=False,
             from err
     import tempfile
     client = cdsapi.Client(quiet=True)
+    grid = model == "era5" and (soil_temp or soil_moisture)
+    dataset = CDS_GRID_DATASET if grid else CDS_DATASET
+    swc = _CDS_SWC
+    if model == "era5_land":
+        dataset = CDS_LAND_DATASET
+        swc = [name.replace("_layer_", "_level_") for name in _CDS_SWC]
+    names = (CDS_VARIABLES + (_CDS_SOIL if soil_temp else [])
+             + (swc if soil_moisture else []) + ([_CDS_LW] if longwave else []))
+    lon = (lon + 180) % 360 - 180
+    periods = (_month_ranges(start, end) if grid else _year_ranges(start, end))
     pieces = []
     with tempfile.TemporaryDirectory() as tmp:
-        for a, b in _year_ranges(start, end):
-            path = os.path.join(tmp, f"era5_{a.year}.nc")
+        for a, b in periods:
+            path = os.path.join(tmp, f"era5_{a.isoformat()[:10]}.nc")
+            request = {"variable": names, "data_format": "netcdf"}
+            if grid:
+                b = (b - pd.Timedelta(days=1)).date()
+                a = a.date()
+                grid_lat, grid_lon = round(lat * 4) / 4, round(lon * 4) / 4
+                grid_lon = (grid_lon + 180) % 360 - 180
+                request.update(
+                    product_type=["reanalysis"], year=[f"{a.year:04d}"],
+                    month=[f"{a.month:02d}"],
+                    day=[f"{day:02d}" for day in range(a.day, b.day + 1)],
+                    time=[f"{hour:02d}:00" for hour in range(24)],
+                    area=[min(90, grid_lat + 0.001), grid_lon,
+                          min(89.999, grid_lat), grid_lon + 0.001],
+                    download_format="unarchived",
+                )
+            else:
+                request.update(location={"longitude": lon, "latitude": lat},
+                               date=[f"{a.isoformat()}/{b.isoformat()}"])
             log.info("CDS: requesting %s..%s (queued requests can take "
                      "minutes)", a, b)
             t0 = time.perf_counter()
-            client.retrieve(CDS_DATASET, {
-                "variable": CDS_VARIABLES + (_CDS_SOIL if soil_temp else [])
-                + (_CDS_SWC if soil_moisture else []),
-                "location": {"longitude": lon, "latitude": lat},
-                "date": [f"{a.isoformat()}/{b.isoformat()}"],
-                "data_format": "netcdf",
-            }).download(path)
+            client.retrieve(dataset, request).download(path)
             log.info("CDS: downloaded %s..%s in %.0fs (%d bytes)", a, b,
                      time.perf_counter() - t0, os.path.getsize(path))
             ds = _read_cds_file(path)
             tdim = "valid_time" if "valid_time" in ds.dims else "time"
-            ds = ds.squeeze(drop=True)
+            ds = ds.squeeze([d for d in ds.dims if d != tdim and ds.sizes[d] == 1])
             pieces.append(ds.rename({tdim: "time"}) if tdim != "time" else ds)
     ds = xr.concat(pieces, dim="time")
+    def values(name, short):
+        return ds[name if name in ds else short].values
+
     cols = from_era5_raw(ds["time"].values,
-                         *(ds[_CDS_SHORT[v]].values for v in CDS_VARIABLES))
+                         *(values(v, _CDS_SHORT[v]) for v in CDS_VARIABLES))
+    if longwave:
+        cols["LW_IN"] = np.asarray(values(_CDS_LW, "strd"), "float64") / 3600.0
     if soil_temp:
         for k, name in zip(SOIL_LAYERS, _CDS_SOIL):
             short = "stl" + name[-1]
-            cols[k] = np.asarray(ds[short].values, "float64") - 273.15
+            cols[k] = np.asarray(values(name, short), "float64") - 273.15
     if soil_moisture:
-        for k, name in zip(SWC_LAYERS, _CDS_SWC):
-            cols[k] = np.asarray(ds["swvl" + name[-1]].values, "float64")
+        for k, name in zip(SWC_LAYERS, swc):
+            cols[k] = np.asarray(values(name, "swvl" + name[-1]), "float64")
     cell = dict(latitude=float(ds.get("latitude", lat)),
                 longitude=float(ds.get("longitude", lon)))
-    attrs = dict(source="cds", model="era5",
+    attrs = dict(source="cds", model=model, dataset=dataset,
                  license="Contains modified Copernicus Climate Change "
                          "Service information")
     return cols, cell, attrs
@@ -308,6 +347,7 @@ _GEE_BANDS = ["temperature_2m", "dewpoint_temperature_2m",
               "u_component_of_wind_10m", "v_component_of_wind_10m",
               "surface_pressure", "total_precipitation_hourly",
               "surface_solar_radiation_downwards_hourly"]
+_GEE_LW = "surface_thermal_radiation_downwards_hourly"
 
 
 def _month_ranges(start: str, end: str):
@@ -319,13 +359,13 @@ def _month_ranges(start: str, end: str):
 
 
 def _fetch_gee(lat, lon, start, end, _model, soil_temp=False,
-               soil_moisture=False, project=None):
+               soil_moisture=False, project=None, longwave=False):
     from get_eo._gee import init_ee
     ee = init_ee(project, need_xee=False)
     soil = [f"soil_temperature_level_{i}" for i in range(1, 5)] if soil_temp else []
     swc = ([f"volumetric_soil_water_layer_{i}" for i in range(1, 5)]
            if soil_moisture else [])
-    names = _GEE_BANDS + soil + swc
+    names = _GEE_BANDS + soil + swc + ([_GEE_LW] if longwave else [])
     pt = ee.Geometry.Point([lon, lat])
     rows, cell = [], {}
     for lo, hi in _month_ranges(start, end):
@@ -339,7 +379,7 @@ def _fetch_gee(lat, lon, start, end, _model, soil_temp=False,
         idx = {n: head.index(n) for n in ["longitude", "latitude", "time"]
                + names}
         for r in tab[1:]:
-            if all(r[idx[b]] is not None for b in names):
+            if all(r[idx[b]] is not None for b in _GEE_BANDS):
                 rows.append(r)
                 cell = dict(latitude=r[idx["latitude"]],
                             longitude=r[idx["longitude"]])
@@ -349,6 +389,8 @@ def _fetch_gee(lat, lon, start, end, _model, soil_temp=False,
     order = np.argsort(arr["time"])
     t = (arr["time"][order] * 1e6).astype("int64").astype("datetime64[ns]")
     cols = from_era5_raw(t, *(arr[b][order] for b in _GEE_BANDS))
+    if longwave:
+        cols["LW_IN"] = arr[_GEE_LW][order] / 3600.0
     for k, b in zip(SOIL_LAYERS, soil):
         cols[k] = arr[b][order] - 273.15
     for k, b in zip(SWC_LAYERS, swc):
@@ -359,14 +401,55 @@ def _fetch_gee(lat, lon, start, end, _model, soil_temp=False,
     return cols, cell, attrs
 
 
+def _fetch_arco(lat, lon, start, end, model, soil_temp=False,
+                soil_moisture=False, longwave=False):
+    if model != "era5":
+        raise ValueError("source='arco' requires model='era5'")
+    start_day, end_day = date.fromisoformat(start), date.fromisoformat(end)
+    if end_day < start_day:
+        raise ValueError("end is before start")
+
+    names = (CDS_VARIABLES + (_CDS_SOIL if soil_temp else [])
+             + (_CDS_SWC if soil_moisture else []) + ([_CDS_LW] if longwave else []))
+    with xr.open_zarr(ARCO_DATASET, consolidated=True, chunks=None) as ds:
+        first = pd.Timestamp(ds.attrs["valid_time_start"]).date()
+        stable = ds.attrs["valid_time_stop"]
+        last = pd.Timestamp(ds.attrs.get("valid_time_stop_era5t") or stable).date()
+        if start_day < first or end_day > last:
+            raise ValueError(f"ARCO ERA5 covers {first} through {last} UTC")
+        # A periodic distance handles the seam between 359.75 and 0 degrees.
+        ilon = int(np.abs((ds.longitude.values - lon + 180) % 360 - 180).argmin())
+        point = (ds[names].sel(time=slice(start, end))
+                 .sel(latitude=lat, method="nearest").isel(longitude=ilon))
+        if point.sizes["time"] != 24 * ((end_day - start_day).days + 1):
+            raise LookupError(f"ARCO ERA5 has incomplete hourly coverage for {start}..{end}")
+        point.load()
+
+    cols = from_era5_raw(point.time.values, *(point[v].values for v in CDS_VARIABLES))
+    if soil_temp:
+        for k, name in zip(SOIL_LAYERS, _CDS_SOIL):
+            cols[k] = point[name].values - 273.15
+    if soil_moisture:
+        for k, name in zip(SWC_LAYERS, _CDS_SWC):
+            cols[k] = point[name].values
+    if longwave:
+        cols["LW_IN"] = np.asarray(point[_CDS_LW].values, "float64") / 3600.0
+    cell = dict(latitude=float(point.latitude), longitude=float(point.longitude))
+    attrs = dict(source="arco", model="era5", dataset=ARCO_DATASET,
+                 stable_through=stable,
+                 license="Contains modified Copernicus Climate Change "
+                         "Service information")
+    return cols, cell, attrs
+
+
 _SOURCES = {"openmeteo": _fetch_openmeteo, "cds": _fetch_cds,
-            "gee": _fetch_gee}
+            "gee": _fetch_gee, "arco": _fetch_arco}
 
 
-def open_era5(aoi, start: str, end: str, *, source: str = "openmeteo",
-              model: str = "era5", co2_ppm: float = 400.0,
-              soil_temp: bool = False, soil_moisture: bool = False,
-              gee_project: str | None = None) -> xr.Dataset:
+def open_era5(aoi, start: str, end: str, *, source: str | None = None,
+              model: str | None = None, co2_ppm: float = 400.0,
+              soil_temp: bool | None = None, soil_moisture: bool | None = None,
+              gee_project: str | None = None, longwave: bool | None = None) -> xr.Dataset:
     """Hourly ERA5 meteorology for the AOI centroid.
 
     Parameters
@@ -375,9 +458,12 @@ def open_era5(aoi, start: str, end: str, *, source: str = "openmeteo",
         Anything :func:`get_eo.open_aoi` accepts, or ``(lon, lat)``.
     start, end : str
         'YYYY-MM-DD', inclusive, UTC.
-    source : {'openmeteo', 'cds', 'gee'}
+    source : {'openmeteo', 'cds', 'gee', 'arco'}
+        Defaults to ARCO for ERA5 and Earth Engine for ERA5-Land. CDS
+        supports both models. Open-Meteo is a limited, explicit option.
     model : {'era5', 'era5_land'}
-        Open-Meteo only. ``era5_land`` is 0.1 degrees (land only).
+        Defaults to ERA5-Land with ``source='gee'`` and ERA5 otherwise.
+        ERA5 is 0.25 degrees and ERA5-Land is 0.1 degrees.
     soil_temp : bool
         Also return ``t_soil_1..4`` [degC], soil temperature of the four
         ERA5 layers (0-7, 7-28, 28-100, 100-289 cm; ``t_soil_3`` is the
@@ -391,6 +477,10 @@ def open_era5(aoi, start: str, end: str, *, source: str = "openmeteo",
         (last layer 100-255 cm); CDS ``volumetric_soil_water_layer_1..4``.
     gee_project : str, optional
         Google Cloud project for ``source='gee'``.
+    longwave : bool
+        Include ``LW_IN`` [W/m²], mean surface downwelling longwave radiation
+        over the hour ending at the UTC timestamp. Supported by GEE, CDS and ARCO.
+        Those three sources default to including longwave and both soil groups.
     co2_ppm : float
         ERA5 has no CO2; a constant column is filled in (default 400 ppm,
         as in the AmeriFlux reader).
@@ -399,13 +489,32 @@ def open_era5(aoi, start: str, end: str, *, source: str = "openmeteo",
     -------
     xr.Dataset
         ``time`` dimension, variables ``t_air rh wind_speed solar_radiation
-        precipitation p_atm co2_ppm`` (plus ``t_soil_1..4`` if asked); scalar ``latitude``/``longitude`` of
-        the ERA5 grid cell actually used.
+        precipitation p_atm co2_ppm`` and any requested soil or longwave
+        variables. Scalar ``latitude`` and ``longitude`` identify the grid cell.
+        Dataset attributes record the source, model, dataset and grid resolution.
     """
     from get_eo._aoi import resolve_aoi
+    if model is None:
+        model = "era5_land" if source == "gee" else "era5"
+    if model not in ("era5", "era5_land"):
+        raise ValueError(f"Unknown model {model!r}; supported: 'era5', 'era5_land'")
+    if source is None:
+        source = "gee" if model == "era5_land" else "arco"
     if source not in _SOURCES:
         raise ValueError(f"Unknown source {source!r}; supported: "
                          f"{', '.join(_SOURCES)}")
+    if source == "gee" and model != "era5_land":
+        raise ValueError("source='gee' requires model='era5_land'")
+    if source == "arco" and model != "era5":
+        raise ValueError("source='arco' requires model='era5'")
+    if date.fromisoformat(end) < date.fromisoformat(start):
+        raise ValueError("end is before start")
+    full = source != "openmeteo"
+    soil_temp = full if soil_temp is None else soil_temp
+    soil_moisture = full if soil_moisture is None else soil_moisture
+    longwave = full if longwave is None else longwave
+    if longwave and source == "openmeteo":
+        raise ValueError("longwave=True requires source='gee', 'cds', or 'arco'")
     if (isinstance(aoi, (tuple, list)) and len(aoi) == 2
             and all(isinstance(v, (int, float)) for v in aoi)):
         lon, lat = aoi
@@ -417,10 +526,13 @@ def open_era5(aoi, start: str, end: str, *, source: str = "openmeteo",
              ", with soil temperature" if soil_temp else "")
     fetch = _SOURCES[source]
     kw = {"project": gee_project} if source == "gee" else {}
+    if longwave:
+        kw["longwave"] = True
     cols, cell, attrs = fetch(lat, lon, start, end, model,
                               soil_temp=soil_temp,
                               soil_moisture=soil_moisture, **kw)
     attrs["requested_latitude"], attrs["requested_longitude"] = lat, lon
+    attrs["grid_resolution_degrees"] = 0.1 if model == "era5_land" else 0.25
     if cell.get("elevation") is not None:
         attrs["grid_elevation_m"] = cell["elevation"]
     ds = _build(cols, cell["latitude"], cell["longitude"], co2_ppm, attrs)

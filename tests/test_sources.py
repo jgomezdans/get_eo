@@ -271,7 +271,7 @@ def test_era5_openmeteo_matches_csv_reader_schema(monkeypatch):
 
     monkeypatch.setattr(_meteo, "_get_json", fake)
     ds = _meteo.open_era5((-96.4701, 41.1651), "2022-07-15", "2022-07-15",
-                          co2_ppm=410.0)
+                          source="openmeteo", co2_ppm=410.0)
     assert list(ds.data_vars) == list(_meteo.VARIABLES)
     assert dict(ds.sizes) == {"time": 3}
     assert ds.rh.values.tolist() == pytest.approx([0.5, 0.6, 1.0])    # clipped
@@ -295,7 +295,7 @@ def test_era5_multi_year_requests_and_bad_source(monkeypatch):
             surface_pressure=[1000.0]))
 
     monkeypatch.setattr(_meteo, "_get_json", fake)
-    ds = _meteo.open_era5((0.0, 0.0), "2021-12-30", "2022-01-02")
+    ds = _meteo.open_era5((0.0, 0.0), "2021-12-30", "2022-01-02", source="openmeteo")
     assert seen == [("2021-12-30", "2021-12-31"), ("2022-01-01", "2022-01-02")]
     assert ds.sizes["time"] == 2
     with pytest.raises(ValueError, match="Unknown source"):
@@ -342,21 +342,31 @@ def test_soil_rejects_unknown_names():
         _soil.open_soilgrids((0.0, 0.0), depths=("0-1cm",), buffer_m=100)
 
 
-def test_era5_gee_source(monkeypatch):
+@pytest.mark.parametrize("longwave", [False, True])
+def test_era5_gee_source(monkeypatch, longwave):
     import types
     from get_eo import _gee as gee
 
-    names = _meteo._GEE_BANDS
+    names = _meteo._GEE_BANDS + (
+        ["surface_thermal_radiation_downwards_hourly"] if longwave else [])
+    if longwave:
+        names = (_meteo._GEE_BANDS + _meteo._CDS_SOIL + _meteo._CDS_SWC
+                 + ["surface_thermal_radiation_downwards_hourly"])
     base = int(np.datetime64("2022-07-15T00:00", "ms").astype("int64"))
     table = [["id", "longitude", "latitude", "time"] + names]
     for h in (2, 0, 1):                       # out of order on purpose
         table.append(["x", -96.45, 41.15, base + h * 3_600_000,
                       300.15, 290.15, 3.0, 4.0, 97000.0, 0.0005, 3.6e6 * h])
-    table.append(["x", -96.45, 41.15, base + 3 * 3_600_000] + [None] * 7)
+        if longwave:
+            table[-1].extend([280.15] * 4 + [0.25] * 4)
+            table[-1].append(None if h == 2 else (300 + h) * 3600)
+    table.append(["x", -96.45, 41.15, base + 3 * 3_600_000] + [None] * len(names))
 
     class FakeIC:
         def filterDate(self, *a): return self
-        def select(self, *a): return self
+        def select(self, bands):
+            assert bands == names
+            return self
         def getRegion(self, *a): return types.SimpleNamespace(
             getInfo=lambda: table)
 
@@ -364,14 +374,125 @@ def test_era5_gee_source(monkeypatch):
         ImageCollection=lambda _id: FakeIC(),
         Geometry=types.SimpleNamespace(Point=lambda c: c))
     monkeypatch.setattr(gee, "init_ee", lambda project=None, need_xee=True: fake)
-    ds = _meteo.open_era5((-96.4701, 41.1651), "2022-07-15", "2022-07-15",
-                          source="gee")
+    opts = ({"model": "era5_land"} if longwave else
+            {"source": "gee", "longwave": False, "soil_temp": False, "soil_moisture": False})
+    ds = _meteo.open_era5((-96.4701, 41.1651), "2022-07-15", "2022-07-15", **opts)
     assert ds.sizes["time"] == 3                      # None row dropped
     assert np.all(np.diff(ds.time.values.astype("int64")) > 0)
     assert ds.t_air.values[0] == pytest.approx(27.0)
     assert ds.solar_radiation.values.tolist() == pytest.approx([0, 1000, 2000])
     assert ds.attrs["model"] == "era5_land"
-    assert list(ds.data_vars) == list(_meteo.VARIABLES)
+    extra = [*_meteo.SOIL_LAYERS, *_meteo.SWC_LAYERS, "LW_IN"] if longwave else []
+    assert list(ds.data_vars) == list(_meteo.VARIABLES) + extra
+    if longwave:
+        np.testing.assert_allclose(ds.LW_IN, [300.0, 301.0, np.nan])
+        assert ds.LW_IN.attrs["units"] == "W/m²"
+
+
+@pytest.mark.parametrize("model, soils, expected_dataset", [
+    ("era5", False, "reanalysis-era5-single-levels-timeseries"),
+    ("era5", True, "reanalysis-era5-single-levels"),
+    ("era5_land", True, "reanalysis-era5-land-timeseries"),
+])
+def test_era5_cds_longwave(monkeypatch, model, soils, expected_dataset):
+    import sys
+    from types import SimpleNamespace
+    import xarray as xr
+
+    def retrieve(dataset, request):
+        assert dataset == expected_dataset
+        if dataset == "reanalysis-era5-single-levels":
+            assert request["day"] == ["15"]
+            assert len(request["time"]) == 24
+            assert request["area"] == [0.001, 0, 0, 0.001]
+        if model == "era5_land":
+            assert "volumetric_soil_water_level_4" in request["variable"]
+        elif soils:
+            assert "volumetric_soil_water_layer_4" in request["variable"]
+        assert "surface_thermal_radiation_downwards" in request["variable"]
+        return SimpleNamespace(download=lambda path: open(path, "wb").close())
+
+    client = SimpleNamespace(retrieve=retrieve)
+    monkeypatch.setitem(sys.modules, "cdsapi", SimpleNamespace(Client=lambda **kw: client))
+    raw = xr.Dataset(
+        {name: ("valid_time", [0.0, 0.0]) for name in _meteo._CDS_SHORT.values()},
+        coords={"valid_time": np.array(["2022-07-15T00", "2022-07-15T01"],
+                                      dtype="datetime64[h]")},
+    )
+    raw["strd"] = ("valid_time", [1_080_000.0, 1_116_000.0])
+    for i in range(1, 5):
+        raw[f"stl{i}"] = ("valid_time", [280.15, 281.15])
+        raw[f"swvl{i}"] = ("valid_time", [0.25, 0.25])
+    raw = raw.expand_dims(latitude=[0.0], longitude=[0.0])
+    monkeypatch.setattr(_meteo, "_read_cds_file", lambda path: raw)
+
+    ds = _meteo.open_era5((0, 0), "2022-07-15", "2022-07-15",
+                         source="cds", model=model,
+                         **({} if soils else {"soil_temp": False, "soil_moisture": False}))
+    assert ds.attrs["model"] == model
+    assert ds.attrs["dataset"] == expected_dataset
+    np.testing.assert_allclose(ds.LW_IN, [300.0, 310.0])
+    assert ("t_soil_4" in ds) == soils
+    assert ("swc_4" in ds) == soils
+    with pytest.raises(ValueError, match="requires source"):
+        _meteo.open_era5((0, 0), "2022-07-15", "2022-07-15",
+                         source="openmeteo", longwave=True)
+
+
+def test_era5_arco_source(monkeypatch):
+    import xarray as xr
+
+    values = [300.15, 290.15, 3.0, 4.0, 97_000.0, 0.0005, 720_000.0]
+    names = (_meteo.CDS_VARIABLES + _meteo._CDS_SOIL + _meteo._CDS_SWC
+             + ["surface_thermal_radiation_downwards"])
+    values += [280.15] * 4 + [0.25] * 4 + [1_080_000.0]
+    dims = ("time", "latitude", "longitude")
+    raw = xr.Dataset(
+        {name: (dims, np.broadcast_to([0.0, value], (24, 1, 2)))
+         for name, value in zip(names, values)},
+        coords={"time": np.arange("2022-07-15T00", "2022-07-16T00",
+                                  dtype="datetime64[h]"),
+                "latitude": [41.25], "longitude": [359.75, 0.0]},
+        attrs={"valid_time_start": "2022-07-14", "valid_time_stop": "2022-07-14",
+               "valid_time_stop_era5t": "2022-07-15"},
+    )
+
+    def open_zarr(store, **kwargs):
+        assert store == _meteo.ARCO_DATASET
+        return raw
+
+    monkeypatch.setattr(xr, "open_zarr", open_zarr)
+    ds = _meteo.open_era5((-0.05, 41.2), "2022-07-15", "2022-07-15")
+    assert ds.attrs["source"] == "arco"
+    assert ds.attrs["model"] == "era5"
+    assert ds.attrs["grid_resolution_degrees"] == 0.25
+    assert len(ds.data_vars) == 16
+    assert ds.longitude.item() == 0.0
+    assert ds.latitude.item() == 41.25
+    assert ds.sizes["time"] == 24
+    assert ds.attrs["stable_through"] == "2022-07-14"
+    for name, value in {"t_air": 27, "wind_speed": 5, "solar_radiation": 200,
+                        "precipitation": 0.5, "LW_IN": 300, "t_soil_4": 7,
+                        "swc_4": 0.25}.items():
+        np.testing.assert_allclose(ds[name], value)
+    with pytest.raises(ValueError, match="ARCO ERA5 covers"):
+        _meteo.open_era5((0, 0), "2022-07-15", "2022-07-16", source="arco")
+
+
+def test_era5_model_zarr_roundtrip(tmp_path):
+    from get_eo import open_cache, to_zarr_cache
+
+    attrs = dict(source="cds", model="era5_land",
+                 dataset="reanalysis-era5-land-timeseries",
+                 grid_resolution_degrees=0.1)
+    cols = {name: [1.0] for name in (*_meteo.VARIABLES[:-1], "LW_IN")}
+    cols["time"] = [np.datetime64("2022-07-15T00")]
+    ds = _meteo._build(cols, 0, 0, 400.0, attrs)
+    path = str(tmp_path / "era5_land.zarr")
+    to_zarr_cache(ds, path)
+    with open_cache(path) as cached:
+        assert {name: cached.attrs[name] for name in attrs} == attrs
+        assert cached.LW_IN.attrs["units"] == "W/m²"
 
 
 def test_unreadable_metadata_item_is_dropped(monkeypatch, mtd_xml):
@@ -414,10 +535,11 @@ def test_era5_soil_temperature_openmeteo(monkeypatch):
         return dict(latitude=41.25, longitude=-96.5, hourly=h)
 
     monkeypatch.setattr(_meteo, "_get_json", fake)
-    plain = _meteo.open_era5((-96.47, 41.16), "2022-07-15", "2022-07-15")
+    plain = _meteo.open_era5((-96.47, 41.16), "2022-07-15", "2022-07-15",
+                             source="openmeteo")
     assert not [v for v in plain.data_vars if v.startswith("t_soil")]
     ds = _meteo.open_era5((-96.47, 41.16), "2022-07-15", "2022-07-15",
-                          soil_temp=True)
+                          source="openmeteo", soil_temp=True)
     assert all(n in seen["hourly"] for n in _meteo._OM_SOIL)
     assert [v for v in ds.data_vars if v.startswith("t_soil")] == [
         "t_soil_1", "t_soil_2", "t_soil_3", "t_soil_4"]
@@ -482,10 +604,10 @@ def test_era5_openmeteo_soil_moisture(monkeypatch):
 
     monkeypatch.setattr(_meteo, "_get_json", fake)
     ds = _meteo.open_era5((-96.47, 41.16), "2022-07-15", "2022-07-15",
-                          soil_moisture=True)
+                          source="openmeteo", soil_moisture=True)
     assert "soil_moisture_0_to_7cm" in seen[0]
     assert [float(ds[f"swc_{i}"].values[0]) for i in range(1, 5)] == pytest.approx(
         [0.30, 0.28, 0.26, 0.24])
     assert ds.swc_1.attrs["units"] == "m3 m-3"
     assert "swc_1" not in _meteo.open_era5(
-        (-96.47, 41.16), "2022-07-15", "2022-07-15")
+        (-96.47, 41.16), "2022-07-15", "2022-07-15", source="openmeteo")

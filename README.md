@@ -11,7 +11,7 @@ import get_eo as geo
 
 SITE = (-96.4701, 41.1649)                      # (lon, lat); or a GeoJSON path, WKT, bbox, ...
 obs  = geo.open_aoi(SITE, "2020-01-01", "2020-12-31", buffer_m=1500)
-met  = geo.open_era5(SITE, "2020-01-01", "2020-12-31")      # hourly
+met  = geo.open_era5(SITE, "2020-07-01", "2020-07-01")      # hourly
 soil = geo.open_soilgrids(SITE, buffer_m=1500)               # 6 depths, 250 m
 dem  = geo.open_dem(SITE, buffer_m=1500)                     # elevation, slope, aspect, 30 m
 
@@ -64,24 +64,40 @@ A dict of lazy `xr.Dataset`s: `s2` (L2A surface reflectance, 10 bands, 10 m),
 * **ECOSTRESS** always comes from NASA Earthdata and needs
   `machine urs.earthdata.nasa.gov login ... password ...` in `~/.netrc`.
 
-### `open_era5(aoi, start, end, source="openmeteo", co2_ppm=400.0)`
+### `open_era5(aoi, start, end, *, model=None, source=None)`
 
-Hourly `t_air` (degC), `rh` (0-1), `wind_speed` (m/s), `solar_radiation`
-(W/m2), `precipitation` (mm), `p_atm` (Pa) and `co2_ppm` on a `time`
-dimension, for the grid cell at the AOI centroid.
+ARCO, Earth Engine and CDS return the same set of hourly fields by default.
+The output includes `t_air` (°C), `rh` (0–1), `wind_speed` (m/s),
+`solar_radiation` and `LW_IN` (W/m²), `precipitation` (mm), `p_atm` (Pa),
+and `co2_ppm` (a configurable constant, 400 ppm by default). It also includes
+`t_soil_1..4` (°C) and `swc_1..4` (m³/m³) for layers 0–7, 7–28, 28–100
+and 100–289 cm below the surface.
 
-| `source=` | Dataset | Notes |
-|-----------|---------|-------|
-| `openmeteo` (default) | ERA5, 0.25 deg | no account; elevation-adjusted and rounded by Open-Meteo |
-| `gee` | ERA5-Land, 0.1 deg | unmodified; `[gee]` |
-| `cds` | ERA5, 0.25 deg | unmodified; `[cds]` and a current-format key in `~/.cdsapirc` (`url: https://cds.climate.copernicus.eu/api`) |
+| Source | Model | Access |
+|--------|-------|--------|
+| `arco` | `era5`, 0.25° | Default for ERA5. [Google's public ARCO ERA5 Zarr store](https://github.com/google-research/arco-era5#025-pressure-and-surface-level-data) requires no account. |
+| `gee` | `era5_land`, 0.1° | Default for ERA5-Land. Install `[gee]` and configure [Earth Engine](https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_LAND_HOURLY). |
+| `cds` | `era5` or `era5_land` | Install `[cds]`, configure `~/.cdsapirc`, and accept the dataset licence. CDS uses [gridded ERA5](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) for soil fields and the [ERA5-Land point time series](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-timeseries) for ERA5-Land. |
+| `openmeteo` | `era5` or `era5_land` | Explicit limited option. [Open-Meteo](https://open-meteo.com/en/docs/historical-weather-api) returns elevation-adjusted and rounded values, with soil fields available on request and no `LW_IN`. |
 
-Timestamps are UTC; solar radiation and precipitation are over the hour
-ending at the timestamp. ERA5 has no CO2, so `co2_ppm` is a constant.
+```python
+era5 = geo.open_era5(SITE, "2020-07-01", "2020-07-01", model="era5")
+land = geo.open_era5(SITE, "2020-07-01", "2020-07-01", model="era5_land")
+land_cds = geo.open_era5(SITE, "2020-07-01", "2020-07-01",
+                        model="era5_land", source="cds")
+geo.to_zarr_cache(land_cds, "era5_land.zarr")
+```
 
-`soil_temp=True` adds `t_soil_1..4` (degC), the four ERA5 soil layers
-(0-7, 7-28, 28-100 and 100-289 cm; layer 3 is the usual deep-soil boundary
-condition). Each carries `depth_top_cm` / `depth_bottom_cm` attributes.
+Dataset attributes record `model`, `source`, `dataset` and
+`grid_resolution_degrees`. These attributes are saved in the Zarr metadata.
+Timestamps are UTC. Radiation is averaged and precipitation summed over the
+hour ending at the timestamp. Pass `soil_temp=False`, `soil_moisture=False`
+or `longwave=False` to omit the corresponding fields.
+
+ARCO uses global chunks for each field and hour, so point requests can
+transfer substantial data over long date ranges. Its `stable_through`
+attribute identifies the most recent date covered by the finalized ERA5
+release. Later dates can use preliminary ERA5T.
 
 ### `open_soilgrids(aoi, properties=..., depths=..., stats=("mean",))`
 
