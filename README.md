@@ -188,7 +188,9 @@ daily = geo.open_coarse(SITE, "2020-07-01", "2020-07-31", buffer_m=5000,
 MODIS land products on the same sinusoidal grid, read from Earth Engine
 (the default; only the AOI window is transferred) or NASA Earthdata
 (`source="earthdata"`; each HDF4 tile is downloaded once, 1 to 80 MB).
-The two sources give identical Datasets.
+Earth Engine covers the full AOI across tile boundaries and splits large
+reads into smaller requests. Earthdata defaults to the tile with the best
+AOI coverage. Pass `tile=` to limit either source to a specific tile.
 
 ```python
 lai = geo.open_modis_product("MCD15A3H", SITE, "2020-05-01", "2020-09-30", buffer_m=1500)

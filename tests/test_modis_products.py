@@ -1,10 +1,13 @@
 """Tests for open_modis_product (MODIS land products)."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 import get_eo as geo
 from get_eo import _coarse_gee
+from get_eo._grid import Bounds
 from get_eo import _modis_products as mp
 from get_eo._modis_products import (
     PRODUCTS, _mcd43_bad, _mcd64_bad, _mcd64_gee_fix, _mod11_bad, _mod13_bad,
@@ -147,6 +150,55 @@ def test_open_modis_product_albedo_bands_and_reproject(monkeypatch):
     assert ds.rio.crs.to_epsg() == 32630
     v = ds.bsa.values
     np.testing.assert_allclose(v[np.isfinite(v)], 16.383, rtol=1e-6)
+
+
+def test_open_modis_product_spans_tiles(monkeypatch):
+    dates = ["2026-06-01", "2026-07-01", "2026-08-01", "2026-09-01"]
+    _fake_gee(monkeypatch, "MCD64A1", dates)
+    kwargs = dict(buffer_m=600_000, layers=["burn_date"])
+    args = ("MCD64A1", (-3.703790, 40.416775), dates[0], "2026-09-30")
+    whole = geo.open_modis_product(*args, **kwargs)
+    assert whole.sizes["time"] == 4
+    assert "tile" not in whole.attrs
+    for tile in ("h17v04", "h18v05"):
+        clipped = geo.open_modis_product(*args, **kwargs, tile=tile)
+        assert clipped.attrs["tile"] == tile
+        assert whole.sizes["x"] > clipped.sizes["x"]
+        assert whole.sizes["y"] > clipped.sizes["y"]
+        for axis, step in (("x", mp.RES_500), ("y", -mp.RES_500)):
+            full_coords = whole[axis].values
+            tile_coords = clipped[axis].values
+            start = round((tile_coords[0] - full_coords[0]) / step)
+            assert start >= 0
+            np.testing.assert_allclose(
+                full_coords[start:start + len(tile_coords)], tile_coords,
+                rtol=0, atol=1e-4)
+
+
+def test_compute_pixels_splits_and_reassembles_native_window(monkeypatch):
+    names = ["BurnDate", "QA"]
+    monkeypatch.setattr(_coarse_gee, "_MAX_PIXEL_BYTES", 160)
+    requests = []
+
+    def compute_pixels(req):
+        grid = req["grid"]
+        width, height = (grid["dimensions"][key] for key in ("width", "height"))
+        assert width * height * len(names) * 9 <= 160
+        affine = grid["affineTransform"]
+        col = int((affine["translateX"] - 10) / 2)
+        row = int((30 - affine["translateY"]) / 2)
+        requests.append((row, col))
+        values = 100 * (row + np.arange(height)[:, None]) + col + np.arange(width)
+        return {"BurnDate": values, "QA": values + 1}
+
+    ee = SimpleNamespace(data=SimpleNamespace(computePixels=compute_pixels))
+    image = SimpleNamespace(select=lambda bands: SimpleNamespace(toDouble=lambda: bands))
+    out = _coarse_gee._pixels(ee, image, names, Bounds(10, 24, 36, 30), 2)
+
+    assert requests == [(0, 0), (0, 8), (1, 0), (1, 8), (2, 0), (2, 8)]
+    expected = 100 * np.arange(3)[:, None] + np.arange(13)
+    np.testing.assert_array_equal(out["BurnDate"], expected)
+    np.testing.assert_array_equal(out["QA"], expected + 1)
 
 
 def test_open_modis_product_bad_args():

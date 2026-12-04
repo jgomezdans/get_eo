@@ -3,9 +3,8 @@
 Earth Engine holds MOD09GA/MYD09GA and VNP09GA/VJ109GA as daily *global*
 mosaics on the same sinusoidal grid as the NASA tiles (``SR-ORG:6974``,
 origin (-20015109.354, 10007554.677), 463.3 / 926.6 m). Each granule read
-is one or two ``ee.data.computePixels`` calls for exactly the native
-window, so nothing is resampled on the server and only the AOI is
-transferred. The values are turned back into the stored DNs, so the QA
+uses ``ee.data.computePixels`` calls for exactly the native window, so
+nothing is resampled on the server and only the AOI is transferred. The values are turned back into the stored DNs, so the QA
 decoding and masking are those of the Earthdata path.
 
 Needs ``pip install 'get_eo[gee]'``, ``earthengine authenticate`` and a
@@ -31,6 +30,7 @@ GEE_COLLECTIONS = {"terra": "MODIS/061/MOD09GA", "aqua": "MODIS/061/MYD09GA",
                    "snpp": "NASA/VIIRS/002/VNP09GA",
                    "noaa20": "NASA/VIIRS/002/VJ109GA"}
 GEE_SINU = "SR-ORG:6974"
+_MAX_PIXEL_BYTES = 48 * 1024**2
 
 # Fill values, as in the HDF files, for masked GEE pixels
 _FILL_REFL = -28672
@@ -72,13 +72,36 @@ def _pixels(ee, image, names: list[str], b: Bounds, res: float) -> dict:
     """``{band: 2-D float64 array}`` for ``names`` over ``b`` at ``res``."""
     nx = int(round((b.xmax - b.xmin) / res))
     ny = int(round((b.ymax - b.ymin) / res))
+    # Earth Engine limits the uncompressed response to 48 MiB and each
+    # dimension to 32K pixels. Earth Engine counts a mask byte in addition
+    # to the eight float64 bytes per band, including for unmasked images.
+    max_pixels = _MAX_PIXEL_BYTES // (9 * len(names))
+    max_side = 32_768
+    expression = image.select(names).toDouble()
+    if nx <= max_side and ny <= max_side and nx * ny <= max_pixels:
+        return _pixel_window(ee, expression, names, nx, ny, b.xmin, b.ymax, res)
+
+    width = min(nx, max_side, max_pixels)
+    height = min(ny, max_side, max_pixels // width)
+    out = {n: np.empty((ny, nx), dtype="float64") for n in names}
+    for row in range(0, ny, height):
+        for col in range(0, nx, width):
+            nr, nc = min(height, ny - row), min(width, nx - col)
+            block = _pixel_window(ee, expression, names, nc, nr,
+                                  b.xmin + col * res, b.ymax - row * res, res)
+            for n in names:
+                out[n][row:row + nr, col:col + nc] = block[n]
+    return out
+
+
+def _pixel_window(ee, expression, names, nx, ny, x0, y0, res):
     req = {
-        "expression": image.select(names).toDouble(),
+        "expression": expression,
         "fileFormat": "NUMPY_NDARRAY",
         "grid": {"dimensions": {"width": nx, "height": ny},
                  "affineTransform": {"scaleX": res, "shearX": 0,
-                                     "translateX": b.xmin, "shearY": 0,
-                                     "scaleY": -res, "translateY": b.ymax},
+                                     "translateX": x0, "shearY": 0,
+                                     "scaleY": -res, "translateY": y0},
                  "crsCode": GEE_SINU},
     }
     for k in range(4):

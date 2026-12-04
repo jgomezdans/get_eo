@@ -617,7 +617,8 @@ def open_modis_product(
         use ``resampling`` (default 'average' when coarsening by 1.5x or
         more, else 'nearest'); QA and class layers are always nearest.
     tile : str, optional
-        Sinusoidal tile, default: the one that best contains the AOI.
+        Restrict the read to this sinusoidal tile. By default Earth Engine
+        covers the whole AOI, and Earthdata uses the tile with best coverage.
     download_dir, gee_project
         As in :func:`get_eo.open_coarse`.
 
@@ -632,7 +633,7 @@ def open_modis_product(
     from get_eo._aoi import resolve_aoi
     from get_eo._coarse import default_cache_dir
     from get_eo._modis import (
-        data_href, granule_date, granule_tile, search_gridded, tile_grid,
+        _expand, data_href, granule_date, granule_tile, search_gridded, tile_grid,
         tiles_for,
     )
     prod = get_product(product)
@@ -668,13 +669,21 @@ def open_modis_product(
     if not found:
         raise LookupError(f"No {prod.name} granules over the AOI between "
                           f"{start} and {end}")
-    cands = {t: tile_grid(t, RES_1K) for t in (tiles_for(footprint) & have)
-             or have}
-    chosen = tile or choose_tile(footprint, cands)
-    g1k, gp = tile_grid(chosen, RES_1K), tile_grid(chosen, prod.res)
+    if source == "gee" and tile is None:
+        chosen = next(iter(have)) if len(have) == 1 else None
+        # The global Earth Engine mosaic shares the MODIS tile grid origin.
+        origin = tile_grid("h00v00", RES_1K)
+        g1k = replace(origin, nx=36 * origin.nx, ny=18 * origin.ny)
+        gp = tile_grid("h00v00", prod.res)
+    else:
+        chosen = tile
+        if chosen is None:
+            cands = {t: tile_grid(t, RES_1K)
+                     for t in (tiles_for(footprint) & have) or have}
+            chosen = choose_tile(footprint, cands)
+        g1k, gp = tile_grid(chosen, RES_1K), tile_grid(chosen, prod.res)
     native = aoi_bounds(footprint, g1k, RES_1K)
     if reproj:
-        from get_eo._modis import _expand
         native = _expand(native, g1k, 2)
     else:
         out = OutGrid(SINU, native, prod.res)
@@ -693,8 +702,8 @@ def open_modis_product(
         gran = [(granule_date(it.id), it.id, data_href(it))
                 for _, it in found if granule_tile(it.id) == chosen]
     gran.sort()
-    log.info("%s: %d granules on %s (%s)", prod.name, len(gran), chosen,
-             source)
+    log.info("%s: %d granules over %s (%s)", prod.name, len(gran),
+             chosen or "the AOI", source)
     return _assemble(prod, ctx, gran, geom, chosen)
 
 
@@ -733,10 +742,12 @@ def _assemble(prod: Product, ctx: ProductContext, gran, geom, tile):
                                              ctx.out.crs, ctx.out.res))
     ds.attrs = dict(
         product=prod.name, description=prod.description, period=prod.period,
-        source=ctx.source, tile=tile, quality=ctx.quality,
+        source=ctx.source, quality=ctx.quality,
         resolution_m=ctx.out.res,
         resampling=ctx.resampling if ctx.reproject else "none (native grid)",
         time_note=f"product date ({prod.period})")
+    if tile is not None:
+        ds.attrs["tile"] = tile
     return ds.rio.write_crs(ctx.out.crs)
 
 
