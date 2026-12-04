@@ -14,8 +14,9 @@ def validate_obs_dataset(ds: xr.Dataset) -> None:
     """Raise ValueError if ``ds`` breaks the observation-dataset contract.
 
     Checks dims, dtypes, attributes, monotonic time, dask backing of the
-    big arrays, and that angle values are in range. Only the (small,
-    eager) angle grids are inspected; no pixel data is read.
+    big arrays, and that angle values are in range. Only eager angle grids
+    are range-checked (the coarse sensors' angles are lazy); no pixel data
+    is read.
     """
     def fail(msg):
         raise ValueError(f"Invalid observation dataset: {msg}")
@@ -54,6 +55,8 @@ def validate_obs_dataset(ds: xr.Dataset) -> None:
         v = ds[name]
         if v.dims != ("time", "ay", "ax"):
             fail(f"{name!r} dims are {v.dims}")
+        if isinstance(v.data, da.Array):
+            continue        # lazy (coarse sensors): don't trigger the reads
         a = v.values
         if not np.isfinite(a).any() and name not in ("vza", "vaa"):
             fail(f"{name!r} has no finite values")

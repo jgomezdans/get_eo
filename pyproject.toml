@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "get_eo"
 version = "0.1.0"
-description = "Earth-observation and driver data (Sentinel-2, ECOSTRESS, ERA5, SoilGrids) as xarray, for crop growth models"
+description = "Earth-observation and driver data (Sentinel-2, ECOSTRESS, MODIS, VIIRS, OLCI, ERA5, SoilGrids) as xarray, for crop growth models"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -35,6 +35,7 @@ dependencies = [
     "pystac-client",
     "requests",
     "zarr>=3",
+    "h5py",
     "fsspec[http]",
 ]
 

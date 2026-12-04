@@ -18,7 +18,7 @@ def _encoding(ds: xr.Dataset) -> dict:
     enc = {}
     for name, v in ds.data_vars.items():
         if v.ndim >= 2:
-            chunks = tuple(min(512, s) if d in ("x", "y") else 1
+            chunks = tuple(min(512, s) if d in ("x", "y", "ax", "ay") else 1
                            for d, s in zip(v.dims, v.shape))
             if "band" in v.dims:
                 chunks = tuple(s if d == "band" else c
@@ -47,7 +47,8 @@ def to_zarr_cache(ds: xr.Dataset, path: str) -> None:
                  for k, v in out.attrs.items()}
     # one zarr chunk == one dask chunk: (1 time, all bands, <=512 x <=512)
     out = out.chunk({d: (1 if d == "time" else -1 if d == "band" else 512)
-                     for d in out.dims if d in ("time", "band", "x", "y")})
+                     for d in out.dims
+                     if d in ("time", "band", "x", "y", "ax", "ay")})
     log.info("to_zarr_cache: computing and writing %s to %s (this is where "
              "the remote reads happen)", dict(out.sizes), path)
     t0 = time.perf_counter()
